@@ -1,109 +1,239 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from embedding_model import get_embeddings
-from vector_db import get_vector_store, get_retriever
-from llm import get_llm
-import os
+
+from vector_db import get_vector_store
+
 from dotenv import load_dotenv
 
 load_dotenv()
 
 app = Flask(__name__)
-CORS(app)  # Enable CORS for all routes
+CORS(app)
 
-retriever = None
 vector_store = None
 
+
 def initialize_services():
-    """Initialize retriever and vector store on first request"""
-    global retriever, vector_store
-    if retriever is None:
+
+    global vector_store
+
+    if vector_store is None:
+
         try:
+
             vector_store = get_vector_store()
-            retriever = get_retriever()
+
         except Exception as e:
+
             print(f"Error initializing services: {e}")
             raise
 
+
 @app.before_request
 def before_request():
-    """Initialize services before each request"""
-    try:
-        initialize_services()
-    except Exception as e:
-        return jsonify({'error': 'Service initialization failed', 'details': str(e)}), 500
 
-@app.route('/api/search', methods=['POST'])
-def search_code():
-    """
-    Search for code files based on natural language query
-    Request: {'query': 'string'}
-    Response: {'success': bool, 'results': [...], 'count': int}
-    """
     try:
-        data = request.get_json()
-        
-        if not data:
-            return jsonify({'error': 'Request body is required'}), 400
-        
-        query = data.get('query', '').strip()
-        
-        if not query:
-            return jsonify({'error': 'Query parameter is required'}), 400
-        
-        if len(query) < 2:
-            return jsonify({'error': 'Query must be at least 2 characters'}), 400
-        
-        # Perform vector search
-        results = retriever.invoke(query)
-        
-        # Format results for frontend
-        formatted_results = []
-        for i, doc in enumerate(results):
-            result = {
-                'id': i,
-                'filename': doc.metadata.get('filename', 'Unknown'),
-                'description': doc.page_content[:300] + ('...' if len(doc.page_content) > 300 else ''),
-                'full_description': doc.page_content,
-                'relevance_score': 0.95
-            }
-            formatted_results.append(result)
-        
-        return jsonify({
-            'success': True,
-            'results': formatted_results,
-            'count': len(formatted_results),
-            'query': query
-        }), 200
-        
+
+        initialize_services()
+
     except Exception as e:
-        print(f"Search error: {e}")
+
         return jsonify({
-            'success': False,
-            'error': 'Search failed',
+            'error': 'Service initialization failed',
             'details': str(e)
         }), 500
 
+
+def calculate_relevance(query, filename, content):
+
+    query_words = query.lower().split()
+
+    filename = filename.lower()
+    content = content.lower()
+
+    score = 0
+
+    # Strong filename relevance
+    for word in query_words:
+
+        if word in filename:
+            score += 100
+
+    # Semantic/content relevance
+    for word in query_words:
+
+        if word in content:
+            score += 10
+
+    return score
+
+
+@app.route('/api/search', methods=['POST'])
+def search_code():
+
+    try:
+
+        data = request.get_json()
+
+        if not data:
+
+            return jsonify({
+                'error': 'Request body is required'
+            }), 400
+
+        query = data.get('query', '').strip()
+
+        if not query:
+
+            return jsonify({
+                'error': 'Query parameter is required'
+            }), 400
+
+        results_with_scores = (
+            vector_store
+            .similarity_search_with_score(
+                query,
+                k=20
+            )
+        )
+
+        ranked_results = []
+
+        for doc, similarity_score in results_with_scores:
+
+            filename = (
+                doc.metadata
+                .get("filename", "")
+            )
+
+            filepath = (
+                doc.metadata
+                .get("filepath", "")
+            )
+
+            content = doc.page_content
+
+            relevance_score = calculate_relevance(
+                query,
+                filename,
+                content
+            )
+
+            # Ignore weak matches
+            if (
+                relevance_score == 0 and
+                similarity_score > 0.35
+            ):
+                continue
+
+            final_score = (
+                relevance_score -
+                (similarity_score * 100)
+            )
+
+            ranked_results.append({
+
+                "filename": filename,
+
+                "filepath": filepath,
+
+                "score": final_score
+            })
+
+        # Sort by relevance
+        ranked_results = sorted(
+            ranked_results,
+            key=lambda x: x["score"],
+            reverse=True
+        )
+
+        # Remove duplicates
+        unique_results = []
+
+        seen_files = set()
+
+        for result in ranked_results:
+
+            if result["filename"] not in seen_files:
+
+                seen_files.add(
+                    result["filename"]
+                )
+
+                unique_results.append({
+
+                    "filename":
+                        result["filename"],
+
+                    "filepath":
+                        result["filepath"]
+                })
+
+            if len(unique_results) == 2:
+                break
+
+        return jsonify({
+
+            "success": True,
+
+            "query": query,
+
+            "count": len(unique_results),
+
+            "results": unique_results
+
+        }), 200
+
+    except Exception as e:
+
+        print(f"Search error: {e}")
+
+        return jsonify({
+
+            "success": False,
+
+            "error": str(e)
+
+        }), 500
+
+
 @app.route('/api/health', methods=['GET'])
 def health():
-    """Health check endpoint"""
+
     return jsonify({
+
         'status': 'ok',
+
         'message': 'Backend is running'
+
     }), 200
+
 
 @app.route('/api/status', methods=['GET'])
 def status():
-    """Get detailed backend status"""
+
     return jsonify({
+
         'backend': 'online',
-        'vector_database': 'initialized' if vector_store else 'not initialized',
-        'retriever': 'ready' if retriever else 'not ready'
+
+        'vector_database':
+            'initialized'
+            if vector_store
+            else 'not initialized'
+
     }), 200
 
+
 if __name__ == '__main__':
+
     print("Starting Code Search Backend...")
     print("Server: http://localhost:5000")
-    print("Endpoints: /api/health, /api/search, /api/status")
-    
-    app.run(debug=True, port=5000, host='0.0.0.0')
+
+    app.run(
+
+        debug=True,
+
+        port=5000,
+
+        host='0.0.0.0'
+    )
