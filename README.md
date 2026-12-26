@@ -71,3 +71,7 @@ python app.py
 ### 7. Open the frontend
 
 Open `frontend/index.html` in your browser and start searching.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
